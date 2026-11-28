@@ -182,6 +182,12 @@ final class SessionBrowserModel {
         refreshRequest += 1
     }
 
+    func refreshForOpening() {
+        guard !isRefreshing, !hasOperationPresentation else { return }
+        if case .loading = content { return }
+        refresh()
+    }
+
     var sidebarForkStatus: SidebarForkStatus {
         if let operationRefreshForkStatus { return operationRefreshForkStatus }
         if isResolvingForks { return .resolving }
@@ -337,8 +343,10 @@ final class SessionBrowserModel {
     }
 
     var hasOperationPresentation: Bool {
-        operationInProgress != nil || workspaceCleanup != nil || operationNotice != nil || deletionConfirmation != nil
+        isCompletingOperation || workspaceCleanup != nil || operationNotice != nil || deletionConfirmation != nil
     }
+
+    var isCompletingOperation: Bool { operationInProgress != nil }
 
     func requestWorkspaceCleanup(at path: String) {
         guard selection == .workspace(path), !hasOperationPresentation else { return }

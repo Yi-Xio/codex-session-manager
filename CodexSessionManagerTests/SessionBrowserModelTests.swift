@@ -3,13 +3,16 @@ import Testing
 @testable import CodexSessionManager
 
 @MainActor
-@Test func openingAndRefreshingLeaveTheCatalogUnselected() async throws {
+@Test func openingReusesInitialLoadAndAnInFlightRefresh() async throws {
     let demo = try await DemoSessionSource().loadCatalog()
     let child = try #require(demo.sessionsByID["demo-missing"])
     let catalog = SessionCatalog(sessions: [child]) { _ in .present }
     let model = SessionBrowserModel(source: MutableSessionSource(catalog: catalog))
 
-    await model.load(request: model.refreshRequest)
+    let initialRequest = model.refreshRequest
+    model.refreshForOpening()
+    #expect(model.refreshRequest == initialRequest)
+    await model.load(request: initialRequest)
     guard case .loaded(let loaded) = model.content else {
         Issue.record("The catalog should be available with no selection")
         return
@@ -17,7 +20,10 @@ import Testing
     #expect(loaded.sessionsByID[child.id] != nil)
     #expect(model.selection == nil)
 
-    model.refresh()
+    model.refreshForOpening()
+    #expect(model.isRefreshing)
+    model.refreshForOpening()
+    #expect(model.refreshRequest == initialRequest + 1)
     await model.load(request: model.refreshRequest)
     #expect(model.selection == nil)
 }
@@ -194,16 +200,27 @@ private func deletionResultIsPresentedWhenTheRefreshResolves(_ outcome: Deletion
     model.selection = .tree(.session(session.id))
     let initialRequest = model.refreshRequest
     #expect(model.sessionOperationProgress == nil)
+    model.requestDeletion(session)
+    #expect(model.deletionConfirmation?.id == session.id)
+    #expect(!model.isCompletingOperation)
+    model.refreshForOpening()
+    #expect(model.refreshRequest == initialRequest)
+    model.deletionConfirmation = nil
     model.delete(session)
     #expect(model.sessionOperationProgress == .deleting)
+    #expect(model.isCompletingOperation)
 
     try await waitForOperationRefresh(model, after: initialRequest)
+    model.refreshForOpening()
+    #expect(model.isCompletingOperation)
+    #expect(model.refreshRequest == initialRequest + 1)
     #expect(model.operationNotice == nil)
     #expect(model.sessionOperationProgress == .deleting)
     #expect(model.operationRestrictions(for: session.id).deletion == .deleting)
 
     await model.load(request: model.refreshRequest)
     #expect(model.sessionOperationProgress == nil)
+    #expect(!model.isCompletingOperation)
     #expect(model.operationNotice?.operation == .deletion)
     #expect(model.operationNotice?.outcome == (outcome == .unconfirmedCascade ? .unconfirmed : .succeeded))
     #expect(model.selection == .tree(.session(session.id)))
@@ -238,6 +255,7 @@ private func migrationResultWaitsForTheRefreshedCatalog(refreshFails: Bool) asyn
     model.selection = .tree(.session(original.id))
     let initialRequest = model.refreshRequest
     model.migrate(original, to: URL(fileURLWithPath: moved.directory, isDirectory: true))
+    #expect(model.isCompletingOperation)
     try await waitForOperationRefresh(model, after: initialRequest)
     #expect(model.sessionOperationProgress == .migrating)
     #expect(model.operationNotice == nil)
@@ -249,6 +267,7 @@ private func migrationResultWaitsForTheRefreshedCatalog(refreshFails: Bool) asyn
     }
     await model.load(request: model.refreshRequest)
     #expect(model.operationNotice?.outcome == .succeeded)
+    #expect(!model.isCompletingOperation)
     #expect(model.sessionOperationProgress == nil)
     #expect(model.operationLayoutRevision == 0)
     #expect((model.operationNotice?.message.contains(SessionBrowserModel.operationRefreshWarning) == true) == refreshFails)
@@ -294,6 +313,7 @@ private func workspaceResultAppliesTheRefreshedCatalogBeforeItCanBeDismissed(
     await model.checkWorkspaceCleanup(id: checkID)
     let initialRequest = model.refreshRequest
     model.confirmWorkspaceCleanup()
+    #expect(model.isCompletingOperation)
     try await waitForOperationRefresh(model, after: initialRequest)
     #expect(model.workspaceCleanup?.isRunning == true)
     model.dismissWorkspaceCleanup()
@@ -312,6 +332,7 @@ private func workspaceResultAppliesTheRefreshedCatalogBeforeItCanBeDismissed(
         return
     }
     #expect(path == removed.directory)
+    #expect(!model.isCompletingOperation)
     #expect(catalogRefreshFailed == (outcome == .refreshFailure))
     #expect((result.items.last?.status == .remaining) == (outcome == .partial))
     #expect((displayed.sessionsByID[removed.id] != nil) == (outcome == .refreshFailure))
@@ -361,7 +382,7 @@ private func operationFixtureSession(_ id: Session.ID, in directory: String) -> 
     #expect(!model.isRefreshing)
 
     await source.replace(with: catalog)
-    model.refresh()
+    model.refreshForOpening()
     #expect(model.isRefreshing)
     #expect(model.catalogWarning == nil)
     await model.load(request: model.refreshRequest)

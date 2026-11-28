@@ -17,6 +17,7 @@ struct SessionBrowserView: View {
     @Bindable var model: SessionBrowserModel
     let sourceLabel: LocalizedStringKey?
 
+    @Binding private var isWindowStowed: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage private var storedWorkspaceLayout: Data
@@ -36,9 +37,13 @@ struct SessionBrowserView: View {
     private let minimumSidebarWidth: CGFloat = 360
     private let preferredSidebarWidth: CGFloat = 380
 
-    init(model: SessionBrowserModel, sourceLabel: LocalizedStringKey?, workspaceLayoutKey: String) {
+    init(
+        model: SessionBrowserModel, sourceLabel: LocalizedStringKey?, workspaceLayoutKey: String,
+        isWindowStowed: Binding<Bool> = .constant(false)
+    ) {
         self.model = model
         self.sourceLabel = sourceLabel
+        _isWindowStowed = isWindowStowed
         _storedWorkspaceLayout = AppStorage(wrappedValue: Data(), workspaceLayoutKey)
     }
 
@@ -116,7 +121,7 @@ struct SessionBrowserView: View {
         }
         .fileDialogMessage("仅更改此会话使用的工作区。实际项目文件需手动迁移")
         .fileDialogConfirmationLabel("迁移会话")
-        .alert(item: operationAlert) { alert in
+        .alert(item: isWindowStowed ? .constant(nil) : operationAlert) { alert in
             switch alert {
             case .confirmDeletion(let session):
                 Alert(
@@ -134,8 +139,8 @@ struct SessionBrowserView: View {
             }
         }
         .sheet(isPresented: Binding(
-            get: { model.workspaceCleanup != nil },
-            set: { if !$0 { model.dismissWorkspaceCleanup() } }
+            get: { !isWindowStowed && model.workspaceCleanup != nil },
+            set: { if !$0, !isWindowStowed { model.dismissWorkspaceCleanup() } }
         )) {
             if let state = model.workspaceCleanup {
                 WorkspaceCleanupSheet(
@@ -531,10 +536,11 @@ struct SessionBrowserView: View {
 
     private var operationAlert: Binding<OperationAlert?> {
         Binding(get: {
+            guard !isWindowStowed else { return nil }
             if let confirmation = model.deletionConfirmation { return .confirmDeletion(confirmation) }
             return model.operationNotice.map(OperationAlert.result)
         }, set: { value in
-            guard value == nil else { return }
+            guard value == nil, !isWindowStowed else { return }
             if model.deletionConfirmation != nil {
                 model.deletionConfirmation = nil
             } else {
