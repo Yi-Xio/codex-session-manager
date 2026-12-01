@@ -115,23 +115,15 @@ struct CodexSharedSessionSource: LiveSessionSource, SessionMigrationSource, Sess
     }
 
     @concurrent
-    func observeCatalog(_ receive: @escaping @Sendable (SessionCatalogUpdate) async -> Void) async throws {
+    func observeCatalog(
+        refreshes: AsyncStream<Int>, receive: @escaping @Sendable (SessionCatalogUpdate) async -> Void
+    ) async throws {
         if case .local = location {
             await forkMetadata.cleanAbandonedCopies()
             try? migrationScratch.cleanOnLaunch()
         }
         try await withConnection { connection, reader, home, _ in
             let updates = await connection.observeActivity()
-            let (catalog, pendingForks) = try await reader.readIndex(connection)
-            let shouldResolveForks = !reader.readForkDetailsInIsolatedStore && !pendingForks.isEmpty
-            let initialCatalog: SessionCatalog
-            if shouldResolveForks {
-                let cached = try await forkMetadata.cachedOrigins(for: pendingForks, in: home)
-                initialCatalog = catalog.applyingForkOrigins(cached, isIncomplete: cached.count != pendingForks.count)
-            } else {
-                initialCatalog = catalog
-            }
-            await receive(.catalog(initialCatalog, resolvingForks: shouldResolveForks))
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask {
                     for try await update in updates {
@@ -139,25 +131,71 @@ struct CodexSharedSessionSource: LiveSessionSource, SessionMigrationSource, Sess
                         await receive(.activity(update))
                     }
                 }
-                if shouldResolveForks {
-                    group.addTask(priority: .utility) {
-                        let result = try await forkMetadata.resolve(
-                            pendingForks, in: home, searchPath: searchPath,
-                            initialWorkspaces: catalog.directories.prefix(2).map(\.id)
-                        ) { partial in
-                            await receive(.forkMetadata(
-                                catalog.applyingForkOrigins(partial, isIncomplete: true), resolvingForks: true
-                            ))
-                        }
-                        try Task.checkCancellation()
-                        await receive(.forkMetadata(catalog.applyingForkOrigins(
-                            result.origins, isIncomplete: result.origins.count != pendingForks.count,
-                            limitedByResources: result.limitedByResources
-                        )))
-                    }
+                group.addTask {
+                    try await readCatalogs(refreshes, connection: connection, reader: reader, home: home, receive: receive)
                 }
-                for try await _ in group {}
+                _ = try await group.next()
+                group.cancelAll()
             }
+        }
+    }
+
+    private func readCatalogs(
+        _ refreshes: AsyncStream<Int>, connection: AppServerConnection, reader: CodexCatalogReader, home: URL,
+        receive: @escaping @Sendable (SessionCatalogUpdate) async -> Void
+    ) async throws {
+        var forkTask: Task<Void, Never>?
+        do {
+            for await request in refreshes {
+                try Task.checkCancellation()
+                forkTask?.cancel()
+                await receive(.readingCatalog(request))
+                let (catalog, pendingForks) = try await reader.readIndex(connection)
+                let shouldResolveForks = !reader.readForkDetailsInIsolatedStore && !pendingForks.isEmpty
+                let initialCatalog: SessionCatalog
+                if shouldResolveForks {
+                    let cached = try await forkMetadata.cachedOrigins(for: pendingForks, in: home)
+                    initialCatalog = catalog.applyingForkOrigins(cached, isIncomplete: cached.count != pendingForks.count)
+                } else {
+                    initialCatalog = catalog
+                }
+                await receive(.catalog(initialCatalog, request: request, resolvingForks: shouldResolveForks))
+
+                // Let the previous fork read release its temporary copies before replacing it.
+                await forkTask?.value
+                try Task.checkCancellation()
+                forkTask = shouldResolveForks ? Task(priority: .utility) {
+                    await resolveForks(pendingForks, catalog: catalog, initialCatalog: initialCatalog,
+                                       home: home, request: request, receive: receive)
+                } : nil
+            }
+        } catch {
+            forkTask?.cancel()
+            await forkTask?.value
+            throw error
+        }
+        forkTask?.cancel()
+        await forkTask?.value
+    }
+
+    private func resolveForks(
+        _ pendingForks: [IndexedForkRollout], catalog: SessionCatalog, initialCatalog: SessionCatalog, home: URL,
+        request: Int, receive: @escaping @Sendable (SessionCatalogUpdate) async -> Void
+    ) async {
+        do {
+            let result = try await forkMetadata.resolve(
+                pendingForks, in: home, searchPath: searchPath, initialWorkspaces: catalog.directories.prefix(2).map(\.id)
+            ) { partial in
+                await receive(.forkMetadata(catalog.applyingForkOrigins(partial, isIncomplete: true),
+                                            request: request, resolvingForks: true))
+            }
+            try Task.checkCancellation()
+            await receive(.forkMetadata(catalog.applyingForkOrigins(
+                result.origins, isIncomplete: result.origins.count != pendingForks.count,
+                limitedByResources: result.limitedByResources
+            ), request: request))
+        } catch {
+            if !Task.isCancelled { await receive(.forkMetadata(initialCatalog, request: request)) }
         }
     }
 

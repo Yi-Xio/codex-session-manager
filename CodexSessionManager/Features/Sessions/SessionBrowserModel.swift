@@ -66,6 +66,7 @@ final class SessionBrowserModel {
         case readOnly
         case activityUnconfirmed
         case inUse
+        case stillLoaded
         case hasForks
         case protectedReview
         case hasAttachments
@@ -83,6 +84,7 @@ final class SessionBrowserModel {
             case .readOnly: "只读"
             case .activityUnconfirmed: "会话使用状态待确认"
             case .inUse: "会话使用中"
+            case .stillLoaded: "Codex 尚未释放会话"
             case .hasForks: "该会话或其子代理还有分叉会话，无法删除"
             case .protectedReview: "关联 Codex 自动审批记录，无法删除"
             case .hasAttachments: "请先处理附属会话"
@@ -143,6 +145,8 @@ final class SessionBrowserModel {
     let catalogScope: SessionCatalogScope
     private static let logger = Logger(subsystem: "local.CodexSessionManager", category: "sessions")
     @ObservationIgnored private var activeLoadID: UUID?
+    @ObservationIgnored private var liveRefreshes: AsyncStream<Int>.Continuation?
+    @ObservationIgnored private var activityDuringCatalogRead: Set<Session.ID>?
     private var hasLiveActivity = false
     private var activityOverrides: [Session.ID: Session.Activity] = [:]
     private var operationRefreshForkStatus: SidebarForkStatus?
@@ -152,6 +156,7 @@ final class SessionBrowserModel {
     private(set) var isResolvingForks = false
     private(set) var catalogWarning: CatalogWarning?
     private(set) var refreshRequest = 0
+    private(set) var loadRequest = 0
     private(set) var catalogLayoutRevision = 0
     private(set) var operationLayoutRevision = 0
     private(set) var migratingSessionID: Session.ID?
@@ -171,15 +176,21 @@ final class SessionBrowserModel {
     }
 
     func refresh() {
-        activeLoadID = nil
-        if operationRefresh == nil {
-            operationRefreshForkStatus = nil
-            invalidateLiveActivity()
-        }
+        if operationRefresh == nil { operationRefreshForkStatus = nil }
         isRefreshing = true
-        isResolvingForks = false
         catalogWarning = nil
         refreshRequest += 1
+        if let liveRefreshes {
+            switch liveRefreshes.yield(refreshRequest) {
+            case .terminated: self.liveRefreshes = nil
+            default: return
+            }
+        }
+
+        activeLoadID = nil
+        if operationRefresh == nil { invalidateLiveActivity() }
+        isResolvingForks = false
+        loadRequest = refreshRequest
     }
 
     func refreshForOpening() {
@@ -460,7 +471,8 @@ final class SessionBrowserModel {
     private func activityRestriction(for session: Session) -> OperationRestriction? {
         // Display state is local to the connected server. Codex checks the writer at execution.
         switch activity(for: session) {
-        case .running, .occupied: .inUse
+        case .running: .inUse
+        case .occupied: .stillLoaded
         case .notLoaded: nil
         case .unknown: .activityUnconfirmed
         }
@@ -472,7 +484,7 @@ final class SessionBrowserModel {
     }
 
     func load(request: Int) async {
-        guard !Task.isCancelled, request == refreshRequest else { return }
+        guard !Task.isCancelled, request == loadRequest else { return }
         let loadID = UUID()
         activeLoadID = loadID
         if case .failed = content {
@@ -486,6 +498,7 @@ final class SessionBrowserModel {
         defer {
             if activeLoadID == loadID {
                 activeLoadID = nil
+                liveRefreshes = nil
                 isRefreshing = false
                 isResolvingForks = false
                 invalidateLiveActivity()
@@ -498,7 +511,12 @@ final class SessionBrowserModel {
         }
         do {
             if let liveSource {
-                try await liveSource.observeCatalog { [weak self] update in
+                let (refreshes, sender) = AsyncStream.makeStream(of: Int.self, bufferingPolicy: .bufferingNewest(1))
+                liveRefreshes?.finish()
+                liveRefreshes = sender
+                sender.yield(refreshRequest)
+                defer { sender.finish() }
+                try await liveSource.observeCatalog(refreshes: refreshes) { [weak self] update in
                     await self?.receive(update, for: loadID)
                 }
             } else {
@@ -514,7 +532,7 @@ final class SessionBrowserModel {
             if case .loaded = content {
                 catalogWarning = CatalogWarning(
                     reason: message ?? String(localized: "无法读取最新会话"),
-                    lostConnection: liveSource != nil && !isRefreshing
+                    lostConnection: hasLiveActivity
                 )
             } else {
                 content = .failed(message)
@@ -525,13 +543,19 @@ final class SessionBrowserModel {
     private func receive(_ update: SessionCatalogUpdate, for loadID: UUID) {
         guard !Task.isCancelled, activeLoadID == loadID else { return }
         switch update {
-        case .catalog(let catalog, let resolvingForks):
-            activityOverrides.removeAll()
+        case .readingCatalog(let request):
+            if request == refreshRequest { activityDuringCatalogRead = [] }
+        case .catalog(let catalog, let request, let resolvingForks):
+            guard request == refreshRequest else { return }
+            let updated = activityDuringCatalogRead ?? []
+            activityOverrides = activityOverrides.filter { updated.contains($0.key) && catalog.sessionsByID[$0.key] != nil }
+            activityDuringCatalogRead = nil
             hasLiveActivity = true
             isRefreshing = false
             isResolvingForks = resolvingForks
             show(catalog, resolvingForks: resolvingForks)
-        case .forkMetadata(let catalog, let resolvingForks):
+        case .forkMetadata(let catalog, let request, let resolvingForks):
+            guard request == refreshRequest else { return }
             isResolvingForks = resolvingForks
             show(catalog, resolvingForks: resolvingForks)
         case .activity(let update):
@@ -540,8 +564,10 @@ final class SessionBrowserModel {
             case (_, .loaded(let displayed)): displayed
             default: nil
             }
-            guard catalog?.sessionsByID[update.id] != nil else { return }
+            // A newly indexed session may send a notification before its first snapshot arrives.
+            guard activityDuringCatalogRead != nil || catalog?.sessionsByID[update.id] != nil else { return }
             activityOverrides[update.id] = update.activity
+            activityDuringCatalogRead?.insert(update.id)
         }
     }
 
@@ -620,5 +646,6 @@ final class SessionBrowserModel {
         guard liveSource != nil else { return }
         hasLiveActivity = false
         activityOverrides.removeAll()
+        activityDuringCatalogRead = nil
     }
 }

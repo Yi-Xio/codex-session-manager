@@ -355,9 +355,9 @@ private func waitForOperationRefresh(_ model: SessionBrowserModel, after request
     try #require(model.refreshRequest == request + 1)
 }
 
-private func operationFixtureSession(_ id: Session.ID, in directory: String) -> Session {
+private func operationFixtureSession(_ id: Session.ID, in directory: String, activity: Session.Activity = .notLoaded) -> Session {
     Session(id: id, directory: directory, title: nil, preview: "", updatedAt: .now, isArchived: false,
-            forkedFromID: nil, parentID: nil, attachedToID: nil, activity: .notLoaded)
+            forkedFromID: nil, parentID: nil, attachedToID: nil, activity: activity)
 }
 
 @MainActor
@@ -398,11 +398,11 @@ private func operationFixtureSession(_ id: Session.ID, in directory: String) -> 
     let (received, acknowledgement) = AsyncStream.makeStream(of: Void.self)
     let source = LiveFixtureSource(catalog: catalog, updates: updates, acknowledgement: acknowledgement)
     let model = SessionBrowserModel(source: source)
-    let load = Task { await model.load(request: model.refreshRequest) }
+    let load = Task { await model.load(request: model.loadRequest) }
     var acknowledgements = received.makeAsyncIterator()
 
     #expect(model.catalogScope == .indexed)
-    sender.yield(.catalog(catalog, resolvingForks: true))
+    sender.yield(.catalog(catalog, request: 0, resolvingForks: true))
     await acknowledgements.next()
     #expect(model.selection == nil)
     #expect(model.activity(for: session) == .running)
@@ -415,13 +415,13 @@ private func operationFixtureSession(_ id: Session.ID, in directory: String) -> 
     sender.yield(.activity(SessionActivityUpdate(id: session.id, activity: .occupied)))
     await acknowledgements.next()
     #expect(model.activity(for: session) == .occupied)
-    sender.yield(.forkMetadata(catalog, resolvingForks: true))
+    sender.yield(.forkMetadata(catalog, request: 0, resolvingForks: true))
     await acknowledgements.next()
     #expect(model.isResolvingForks)
     #expect(model.selection == nil)
     #expect(model.activity(for: session) == .occupied)
     model.selection = .tree(.session(session.id))
-    sender.yield(.forkMetadata(catalog))
+    sender.yield(.forkMetadata(catalog, request: 0))
     await acknowledgements.next()
     #expect(!model.isResolvingForks)
     #expect(model.selection == .tree(.session(session.id)))
@@ -437,7 +437,7 @@ private func operationFixtureSession(_ id: Session.ID, in directory: String) -> 
     #expect(model.operationRestrictions(for: leaf.id).deletion == nil)
 
     let incomplete = catalog.applyingForkOrigins([:], isIncomplete: true)
-    sender.yield(.forkMetadata(incomplete))
+    sender.yield(.forkMetadata(incomplete, request: 0))
     await acknowledgements.next()
     #expect(model.operationRestrictions(for: leaf.id).deletion == nil)
     #expect(model.operationRestrictions(for: leaf.id).rechecksIncompleteRelationships)
@@ -445,6 +445,8 @@ private func operationFixtureSession(_ id: Session.ID, in directory: String) -> 
     #expect(model.deletionConfirmation?.id == leaf.id)
     model.deletionConfirmation = nil
 
+    model.refresh()
+    #expect(model.isRefreshing)
     sender.finish(throwing: AppServerError.disconnected)
     await load.value
     #expect(model.activity(for: session) == .unknown)
@@ -469,7 +471,7 @@ private func operationFixtureSession(_ id: Session.ID, in directory: String) -> 
     let (starts, reportStart) = AsyncStream<Int>.makeStream()
     let source = RestartableLiveSource(catalog: catalog, reportStart: reportStart)
     let model = SessionBrowserModel(source: source)
-    let request = model.refreshRequest
+    let request = model.loadRequest
     var launches = starts.makeAsyncIterator()
 
     let previous = Task { await model.load(request: request) }
@@ -495,48 +497,100 @@ private func operationFixtureSession(_ id: Session.ID, in directory: String) -> 
 }
 
 @MainActor
+@Test func openingRefreshAppliesLiveActivityBeforeItsCatalogArrives() async throws {
+    let session = operationFixtureSession("open", in: "/fixture/workspace", activity: .occupied)
+    let catalog = SessionCatalog(sessions: [session]) { _ in .present }
+    let (updates, sender) = AsyncThrowingStream.makeStream(of: SessionCatalogUpdate.self)
+    let (received, acknowledgement) = AsyncStream.makeStream(of: Void.self)
+    let source = LiveFixtureSource(catalog: catalog, updates: updates, acknowledgement: acknowledgement)
+    let model = SessionBrowserModel(source: source)
+    let load = Task { await model.load(request: model.loadRequest) }
+    defer { sender.finish() }
+    var acknowledgements = received.makeAsyncIterator()
+
+    sender.yield(.catalog(catalog, request: 0))
+    await acknowledgements.next()
+    model.selection = .tree(.session(session.id))
+    let connectionRequest = model.loadRequest
+    model.refreshForOpening()
+    model.refreshForOpening()
+    #expect(model.isRefreshing)
+    #expect(model.loadRequest == connectionRequest)
+    #expect(model.refreshRequest == 1)
+    #expect(model.operationRestrictions(for: session.id).deletion == .stillLoaded)
+
+    sender.yield(.readingCatalog(model.refreshRequest))
+    sender.yield(.activity(SessionActivityUpdate(id: session.id, activity: .notLoaded)))
+    await acknowledgements.next()
+    await acknowledgements.next()
+    #expect(model.isRefreshing)
+    #expect(!model.activity(for: session).isInUse)
+    #expect(model.operationRestrictions(for: session.id).deletion == nil)
+
+    sender.yield(.catalog(catalog, request: model.refreshRequest))
+    await acknowledgements.next()
+    #expect(!model.isRefreshing)
+    #expect(model.activity(for: session) == .notLoaded)
+    #expect(model.operationRestrictions(for: session.id).deletion == nil)
+    #expect(model.selection == .tree(.session(session.id)))
+
+    model.refresh()
+    sender.yield(.readingCatalog(model.refreshRequest))
+    sender.yield(.catalog(catalog, request: model.refreshRequest))
+    await acknowledgements.next()
+    await acknowledgements.next()
+    #expect(model.operationRestrictions(for: session.id).deletion == .stillLoaded)
+    sender.finish()
+    await load.value
+}
+
+@MainActor
 @Test func operationRefreshKeepsLiveActivityForNewlyListedSessions() async throws {
     let deleted = operationFixtureSession("delete", in: "/fixture/workspace")
     let added = operationFixtureSession("added", in: deleted.directory)
     let original = SessionCatalog(sessions: [deleted]) { _ in .present }
     let refreshed = SessionCatalog(sessions: [added]) { _ in .present }
-    let (starts, reportStart) = AsyncStream<Int>.makeStream()
-    let source = RestartableLiveSource(catalog: original, reportStart: reportStart, catalogAfterDeletion: refreshed)
+    let (updates, sender) = AsyncThrowingStream.makeStream(of: SessionCatalogUpdate.self)
+    let (received, acknowledgement) = AsyncStream.makeStream(of: Void.self)
+    let source = LiveFixtureSource(catalog: original, updates: updates, acknowledgement: acknowledgement) { session in
+        #expect(session.id == deleted.id)
+    }
     let model = SessionBrowserModel(source: source)
-    var launches = starts.makeAsyncIterator()
+    let load = Task { await model.load(request: model.loadRequest) }
+    defer { sender.finish() }
+    var acknowledgements = received.makeAsyncIterator()
 
-    let initial = Task { await model.load(request: model.refreshRequest) }
-    #expect(await launches.next() == 0)
-    await source.send(.forkMetadata(original), for: 0)
+    sender.yield(.catalog(original, request: 0))
+    await acknowledgements.next()
     model.selection = .tree(.session(deleted.id))
     let initialRequest = model.refreshRequest
     model.delete(deleted)
-    do {
-        try await waitForOperationRefresh(model, after: initialRequest)
-    } catch {
-        await source.finish(0)
-        await initial.value
-        throw error
-    }
-    await source.finish(0)
-    await initial.value
+    try await waitForOperationRefresh(model, after: initialRequest)
+    #expect(model.loadRequest == 0)
+    sender.yield(.catalog(original, request: initialRequest))
+    await acknowledgements.next()
+    #expect(model.operationNotice == nil)
 
-    let reload = Task { await model.load(request: model.refreshRequest) }
-    #expect(await launches.next() == 1)
+    let request = model.refreshRequest
+    sender.yield(.readingCatalog(request))
+    // A new session can send activity before the updated list and result alert arrive.
+    sender.yield(.activity(SessionActivityUpdate(id: added.id, activity: .occupied)))
+    sender.yield(.catalog(refreshed, request: request))
+    await acknowledgements.next()
+    await acknowledgements.next()
+    await acknowledgements.next()
     #expect(model.operationNotice?.outcome == .succeeded)
     #expect(model.operationLayoutRevision == 0)
 
-    // Notifications from the new observer can arrive before the result alert opens.
-    await source.send(.activity(SessionActivityUpdate(id: added.id, activity: .occupied)), for: 1)
-    await source.send(.forkMetadata(refreshed), for: 1)
+    sender.yield(.forkMetadata(refreshed, request: request))
+    await acknowledgements.next()
     model.showOperationUpdate()
     model.operationNotice = nil
     #expect(model.activity(for: added) == .occupied)
-    #expect(model.operationRestrictions(for: added.id).deletion == .inUse)
+    #expect(model.operationRestrictions(for: added.id).deletion == .stillLoaded)
 
-    await source.finish(1)
-    await reload.value
-    reportStart.finish()
+    sender.finish()
+    await load.value
 }
 
 @MainActor
@@ -560,29 +614,29 @@ private func operationFixtureSession(_ id: Session.ID, in directory: String) -> 
     let (received, acknowledgement) = AsyncStream.makeStream(of: Void.self)
     let source = LiveFixtureSource(catalog: missingParent, updates: updates, acknowledgement: acknowledgement)
     let model = SessionBrowserModel(source: source)
-    let load = Task { await model.load(request: model.refreshRequest) }
+    let load = Task { await model.load(request: model.loadRequest) }
     defer { sender.finish() }
     var acknowledgements = received.makeAsyncIterator()
 
-    sender.yield(.catalog(missingParent))
+    sender.yield(.catalog(missingParent, request: 0))
     await acknowledgements.next()
     model.selection = .tree(rowID)
     #expect(missingParent.directChildren(of: rowID, in: child.directory).map(\.id) == [child.id])
     #expect(model.operationRestrictions(for: rowID).migration == .notInIndex)
     #expect(model.operationRestrictions(for: rowID).deletion == .hasForks)
 
-    sender.yield(.catalog(pendingForks, resolvingForks: true))
+    sender.yield(.catalog(pendingForks, request: 0, resolvingForks: true))
     await acknowledgements.next()
     #expect(model.selection == .tree(rowID))
     #expect(model.operationRestrictions(for: rowID).deletion == .notInIndex)
-    sender.yield(.forkMetadata(pendingForks))
+    sender.yield(.forkMetadata(pendingForks, request: 0))
     await acknowledgements.next()
     #expect(model.selection == nil)
 
-    sender.yield(.catalog(missingParent))
+    sender.yield(.catalog(missingParent, request: 0))
     await acknowledgements.next()
     model.selection = .tree(rowID)
-    sender.yield(.catalog(withParent))
+    sender.yield(.catalog(withParent, request: 0))
     await acknowledgements.next()
     #expect(model.selection == .tree(.session(parentID)))
     #expect(model.operationRestrictions(for: .session(parentID)).deletion == .hasForks)
@@ -646,10 +700,10 @@ private func operationFixtureSession(_ id: Session.ID, in directory: String) -> 
     let (received, acknowledgement) = AsyncStream.makeStream(of: Void.self)
     let source = LiveFixtureSource(catalog: catalog, updates: updates, acknowledgement: acknowledgement)
     let model = SessionBrowserModel(source: source)
-    let load = Task { await model.load(request: model.refreshRequest) }
+    let load = Task { await model.load(request: model.loadRequest) }
     defer { sender.finish() }
     var acknowledgements = received.makeAsyncIterator()
-    sender.yield(.catalog(catalog))
+    sender.yield(.catalog(catalog, request: 0))
     await acknowledgements.next()
 
     model.requestDeletion(parent)
@@ -677,13 +731,13 @@ private func operationFixtureSession(_ id: Session.ID, in directory: String) -> 
     for owner in [parent.id, nested.id] {
         let attached = session("attached", attachedTo: owner)
         let catalog = SessionCatalog(sessions: sessions + [attached]) { _ in .present }
-        sender.yield(.catalog(catalog))
+        sender.yield(.catalog(catalog, request: 0))
         await acknowledgements.next()
         #expect(model.operationRestrictions(for: parent.id).deletion == .hasAttachments)
         #expect(model.operationRestrictions(for: attached.id).deletion == nil)
         #expect(model.operationRestrictions(for: unrelated.id).deletion == nil)
     }
-    sender.yield(.catalog(catalog))
+    sender.yield(.catalog(catalog, request: 0))
     await acknowledgements.next()
     model.requestDeletion(parent)
     let reviewConfirmation = try #require(model.deletionConfirmation)
@@ -691,7 +745,7 @@ private func operationFixtureSession(_ id: Session.ID, in directory: String) -> 
     let withProtectedReview = SessionCatalog(
         sessions: sessions, hiddenSessionIDs: ["review"], protectedReviewOwnerIDs: [nested.id]
     ) { _ in .present }
-    sender.yield(.catalog(withProtectedReview))
+    sender.yield(.catalog(withProtectedReview, request: 0))
     await acknowledgements.next()
     #expect(model.operationRestrictions(for: parent.id).deletion == .protectedReview)
     #expect(model.operationRestrictions(for: unrelated.id).deletion == nil)
@@ -704,37 +758,30 @@ private func operationFixtureSession(_ id: Session.ID, in directory: String) -> 
     await load.value
 }
 
-private actor RestartableLiveSource: LiveSessionSource, SessionDeletionSource {
+private actor RestartableLiveSource: LiveSessionSource {
     nonisolated let catalogScope: SessionCatalogScope = .indexed
-    private var catalog: SessionCatalog
-    private let catalogAfterDeletion: SessionCatalog?
+    private let catalog: SessionCatalog
     let reportStart: AsyncStream<Int>.Continuation
     private var nextRun = 0
     private var receivers: [Int: @Sendable (SessionCatalogUpdate) async -> Void] = [:]
     private var exits: [Int: CheckedContinuation<Void, Never>] = [:]
 
-    init(catalog: SessionCatalog, reportStart: AsyncStream<Int>.Continuation,
-         catalogAfterDeletion: SessionCatalog? = nil) {
+    init(catalog: SessionCatalog, reportStart: AsyncStream<Int>.Continuation) {
         self.catalog = catalog
         self.reportStart = reportStart
-        self.catalogAfterDeletion = catalogAfterDeletion
     }
 
     func loadCatalog() async throws -> SessionCatalog { catalog }
 
-    func delete(_ session: Session) async throws {
-        guard let catalogAfterDeletion else {
-            Issue.record("An observer restart must not submit a deletion")
-            throw AppServerError.disconnected
-        }
-        catalog = catalogAfterDeletion
-    }
-
-    func observeCatalog(_ receive: @escaping @Sendable (SessionCatalogUpdate) async -> Void) async throws {
+    func observeCatalog(
+        refreshes: AsyncStream<Int>, receive: @escaping @Sendable (SessionCatalogUpdate) async -> Void
+    ) async throws {
+        var requests = refreshes.makeAsyncIterator()
+        guard let request = await requests.next() else { return }
         let run = nextRun
         nextRun += 1
         receivers[run] = receive
-        await receive(.catalog(catalog, resolvingForks: true))
+        await receive(.catalog(catalog, request: request, resolvingForks: true))
         // A cancelled connection can still be waiting for its worker to exit.
         await withCheckedContinuation { exit in
             exits[run] = exit
@@ -757,14 +804,21 @@ private struct LiveFixtureSource: LiveSessionSource, SessionDeletionSource {
     let catalog: SessionCatalog
     let updates: AsyncThrowingStream<SessionCatalogUpdate, any Error>
     let acknowledgement: AsyncStream<Void>.Continuation
+    var onDelete: (@Sendable (Session) async throws -> Void)? = nil
 
     func loadCatalog() async throws -> SessionCatalog { catalog }
 
     func delete(_ session: Session) async throws {
-        Issue.record("Catalog and activity updates must not submit a deletion")
+        guard let onDelete else {
+            Issue.record("Catalog and activity updates must not submit a deletion")
+            return
+        }
+        try await onDelete(session)
     }
 
-    func observeCatalog(_ receive: @escaping @Sendable (SessionCatalogUpdate) async -> Void) async throws {
+    func observeCatalog(
+        refreshes _: AsyncStream<Int>, receive: @escaping @Sendable (SessionCatalogUpdate) async -> Void
+    ) async throws {
         defer { acknowledgement.finish() }
         for try await update in updates {
             await receive(update)

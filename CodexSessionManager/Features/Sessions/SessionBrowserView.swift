@@ -48,7 +48,7 @@ struct SessionBrowserView: View {
     }
 
     var body: some View {
-        let request = model.refreshRequest
+        let request = model.loadRequest
         let progress = model.sessionOperationProgress
         let sidebarIsEmpty = if case .loaded(let catalog) = model.content { showsEmptySidebar(catalog) } else { false }
         NavigationSplitView {

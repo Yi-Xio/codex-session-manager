@@ -418,7 +418,9 @@ enum SessionMigrationError: LocalizedError {
 }
 
 protocol LiveSessionSource: SessionSource {
-    func observeCatalog(_ receive: @escaping @Sendable (SessionCatalogUpdate) async -> Void) async throws
+    func observeCatalog(
+        refreshes: AsyncStream<Int>, receive: @escaping @Sendable (SessionCatalogUpdate) async -> Void
+    ) async throws
     func prioritizeForks(in workspaces: [String]) async
 }
 
@@ -432,7 +434,8 @@ struct SessionActivityUpdate: Sendable {
 }
 
 enum SessionCatalogUpdate: Sendable {
-    case catalog(SessionCatalog, resolvingForks: Bool = false)
-    case forkMetadata(SessionCatalog, resolvingForks: Bool = false)
+    case readingCatalog(Int)
+    case catalog(SessionCatalog, request: Int, resolvingForks: Bool = false)
+    case forkMetadata(SessionCatalog, request: Int, resolvingForks: Bool = false)
     case activity(SessionActivityUpdate)
 }
