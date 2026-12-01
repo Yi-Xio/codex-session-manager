@@ -79,7 +79,6 @@ final class SessionApplicationDelegate: NSObject, NSApplicationDelegate {
 
         registration.isStowed = true
         window.orderOut(nil)
-        NSApp.setActivationPolicy(.accessory)
         return false
     }
 
@@ -96,7 +95,12 @@ final class SessionApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openFromStatusBar() {
-        guard let registration = windows.last else { return }
+        guard let registration = windows.last, let window = registration.window else { return }
+        if registration.isStowed, !window.isOnActiveSpace,
+           !window.collectionBehavior.contains(.canJoinAllSpaces) {
+            // Keep the stowed window eligible to move through asynchronous app activation.
+            window.collectionBehavior.insert(.moveToActiveSpace)
+        }
         show(registration, refresh: true)
 
         if let pendingActivation {
@@ -141,9 +145,6 @@ final class SessionApplicationDelegate: NSObject, NSApplicationDelegate {
 
     private func show(_ registration: SessionWindowRegistration.WindowView, refresh: Bool) {
         guard let window = registration.window else { return }
-        if NSApp.activationPolicy() != .regular {
-            NSApp.setActivationPolicy(.regular)
-        }
         if NSApp.isHidden { NSApp.unhide(nil) }
         if window.isMiniaturized { window.deminiaturize(nil) }
 
