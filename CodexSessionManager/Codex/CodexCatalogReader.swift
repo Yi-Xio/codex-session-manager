@@ -1,7 +1,7 @@
 import Foundation
 
 struct CodexCatalogReader {
-    static let supportedVersions = ["0.171.0", "0.172.0"]
+    static let minimumIndexedListVersion = "0.171.0"
     var pageSize = 100
     var readForkDetailsInIsolatedStore = false
 
@@ -16,16 +16,23 @@ struct CodexCatalogReader {
             throw AppServerError.unexpectedHome
         }
         // Codex's daemon also identifies the server version from the first user-agent token.
-        let product = initialization.userAgent?.split(whereSeparator: \.isWhitespace).first
-        let parts = product?.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
-        let reportedVersion: String?
-        if let parts, parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty {
-            reportedVersion = String(parts[1])
-        } else {
-            reportedVersion = nil
+        guard let product = initialization.userAgent?.split(whereSeparator: \.isWhitespace).first else {
+            throw AppServerError.invalidResponse
         }
-        guard let reportedVersion, Self.supportedVersions.contains(reportedVersion) else {
-            throw AppServerError.unsupportedVersion(reported: reportedVersion, supported: Self.supportedVersions)
+        let parts = product.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty else { throw AppServerError.invalidResponse }
+        let reportedVersion = String(parts[1])
+        let release = reportedVersion.prefix { $0 != "+" }.split(
+            separator: "-", maxSplits: 1, omittingEmptySubsequences: false
+        )
+        guard let core = release.first,
+              core.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil else {
+            throw AppServerError.invalidResponse
+        }
+        // Default listing can repair the index. Keep the verified minimum for useStateDbOnly.
+        let comparison = core.compare(Self.minimumIndexedListVersion, options: .numeric)
+        guard comparison != .orderedAscending, comparison != .orderedSame || release.count == 1 else {
+            throw AppServerError.unsupportedVersion(reported: reportedVersion, minimum: Self.minimumIndexedListVersion)
         }
         try await connection.notifyInitialized()
         return reportedVersion

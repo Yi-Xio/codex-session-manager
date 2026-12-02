@@ -14,8 +14,8 @@ import Testing
     #expect(try framer.append(Data(":3}\n".utf8)) == [Data(#"{"id":3}"#.utf8)])
 }
 
-@Test(arguments: ["0.170.0", "0.173.0"])
-func rejectsUnverifiedVersionsBeforeRequestingSessionData(version: String) async throws {
+@Test(arguments: ["0.170.0", "0.171.0-beta.1"])
+func rejectsVersionsOlderThanIndexedListBaseline(version: String) async throws {
     let root = try makeTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let connection = AppServerConnection()
@@ -33,9 +33,9 @@ func rejectsUnverifiedVersionsBeforeRequestingSessionData(version: String) async
     do {
         try await CodexCatalogReader().initialize(connection, expectedHome: root)
         Issue.record("Expected the version check to reject the connection")
-    } catch AppServerError.unsupportedVersion(let reported, let supported) {
+    } catch AppServerError.unsupportedVersion(let reported, let minimum) {
         #expect(reported == version)
-        #expect(supported == CodexCatalogReader.supportedVersions)
+        #expect(minimum == CodexCatalogReader.minimumIndexedListVersion)
     } catch {
         await connection.closeAndWait()
         throw error
@@ -724,14 +724,15 @@ func refusesInconsistentCodexCatalog(duplicateInArchive: Bool) async throws {
     }
 }
 
-@Test func readsIndexedCatalogAndSeparatesActivityNotifications() async throws {
+@Test(arguments: ["0.171.0", "0.173.0", "0.200.0"])
+func readsIndexedCatalogAndSeparatesActivityNotifications(version: String) async throws {
     let root = try makeTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let connection = AppServerConnection()
     let script = #"""
     set -eu
     read -r initialize
-    printf '{"id":1,"result":{"codexHome":"%s","userAgent":"codex-tui/0.171.0 (fixture)"}}\n' "$CODEX_HOME"
+    printf '{"id":1,"result":{"codexHome":"%s","userAgent":"codex-tui/%s (fixture)"}}\n' "$CODEX_HOME" "$FIXTURE_VERSION"
     read -r initialized
     read -r ordinary
     case "$ordinary" in *'"useStateDbOnly":true'*) ;; *) exit 1 ;; esac
@@ -747,11 +748,12 @@ func refusesInconsistentCodexCatalog(duplicateInArchive: Bool) async throws {
         executable: URL(fileURLWithPath: "/bin/sh"),
         arguments: ["-c", script],
         directory: root,
-        environment: ["CODEX_HOME": root.path]
+        environment: ["CODEX_HOME": root.path, "FIXTURE_VERSION": version]
     )
     do {
         let reader = CodexCatalogReader()
-        try await reader.initialize(connection, expectedHome: root)
+        let reportedVersion = try await reader.initialize(connection, expectedHome: root)
+        #expect(reportedVersion == version)
         var updates = await connection.observeActivity().makeAsyncIterator()
         let catalog = try await reader.read(connection)
         #expect(catalog.sessionsByID["fixture"]?.activity == .running)

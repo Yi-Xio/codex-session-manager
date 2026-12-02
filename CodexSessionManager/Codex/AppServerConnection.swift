@@ -11,7 +11,7 @@ enum AppServerError: LocalizedError {
     case repeatedCursor
     case inconsistentCatalog
     case unexpectedHome
-    case unsupportedVersion(reported: String?, supported: [String])
+    case unsupportedVersion(reported: String, minimum: String)
     case socketFailure(String)
 
     var errorDescription: String? {
@@ -32,12 +32,8 @@ enum AppServerError: LocalizedError {
             String(localized: "Codex 返回了重复会话或不一致的附属关系。请刷新重试")
         case .unexpectedHome:
             String(localized: "Codex 服务连接的会话库与请求的路径不同")
-        case .unsupportedVersion(let reported, let supported):
-            if let reported {
-                String(localized: "Codex 服务版本为 \(reported)。本版 App 支持 \(supported.joined(separator: "、"))")
-            } else {
-                String(localized: "无法识别 Codex 服务版本。本版 App 支持 \(supported.joined(separator: "、"))")
-            }
+        case .unsupportedVersion(let reported, let minimum):
+            String(localized: "Codex 服务版本为 \(reported)。读取现有索引需要 \(minimum) 或更新版本")
         case .socketFailure(let reason):
             String(localized: "共享 Codex 连接失败（\(reason)）")
         }
