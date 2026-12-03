@@ -3,3 +3,6 @@ DerivedData/
 .build/
 xcuserdata/
 *.xcresult
+/Windows/App/bin/
+/Windows/App/obj/
+/Windows/.vs/

@@ -70,9 +70,7 @@ struct IndexedForkRollout: Equatable, Sendable {
                       !bytes.isEmpty else { return nil }
                 if let end = bytes.firstIndex(of: 0x0A) {
                     header.append(bytes[..<end])
-                    guard let record = try? JSONDecoder().decode(RolloutForkHeader.self, from: header),
-                          record.type == "session_meta", record.payload.id == rollout.id,
-                          let origin = record.payload.forkOrigin,
+                    guard let origin = CodexRolloutHeader.forkOrigin(from: header, id: rollout.id),
                           try FileStamp(source) == stamp else { return nil }
                     return origin
                 }
@@ -161,47 +159,5 @@ struct IndexedForkRollout: Equatable, Sendable {
 
     private static func posixError() -> POSIXError {
         POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-    }
-}
-
-private struct RolloutForkHeader: Decodable {
-    let type: String
-    let payload: Metadata
-
-    struct Metadata: Decodable {
-        let id: String
-        let forkedFromID: String?
-        let parentThreadID: String?
-        let historyMode: String?
-        let source: Source?
-
-        enum CodingKeys: String, CodingKey {
-            case id, source
-            case forkedFromID = "forked_from_id"
-            case parentThreadID = "parent_thread_id"
-            case historyMode = "history_mode"
-        }
-
-        var forkOrigin: ForkOrigin? {
-            guard historyMode == "legacy" || historyMode == "paginated" else { return nil }
-            for related in [forkedFromID, parentThreadID].compactMap({ $0 }) {
-                guard related != id, UUID(uuidString: related) != nil else { return nil }
-            }
-            return ForkOrigin(id: forkedFromID, isSubAgent: source?.isSubAgent == true, parentID: parentThreadID)
-        }
-    }
-
-    struct Source: Decodable {
-        let isSubAgent: Bool
-
-        private enum CodingKeys: String, CodingKey { case subagent }
-
-        init(from decoder: any Decoder) throws {
-            if let name = try? decoder.singleValueContainer().decode(String.self) {
-                isSubAgent = name == "subagent"
-            } else {
-                isSubAgent = try decoder.container(keyedBy: CodingKeys.self).contains(.subagent)
-            }
-        }
     }
 }
