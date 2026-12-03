@@ -9,14 +9,19 @@ internal record BrowserCommand(string Kind, string? Key = null, string? Target =
 internal record BrowserCategory(string Key, string Name, bool IsStandard);
 internal record BrowserValue(string Title, string? Target, string? Hint);
 internal record BrowserField(string Title, BrowserValue[] Values, bool Monospace);
-internal record BrowserDetails(string Key, string Title, string? Status, string? Activity, bool Active, BrowserField[] Fields);
+internal record BrowserActions(string? MigrationDisabled, string? DeletionDisabled);
+internal record BrowserOperationEntry(string Title, string? Subtitle);
+internal record BrowserOperation(
+    string Token, string Phase, string Title, string? Message, string? Path, bool Workspace, BrowserOperationEntry[] Entries);
+internal record BrowserDetails(string Key, string Title, string? Status, string? Activity, bool Active, BrowserField[] Fields,
+    BrowserActions? Actions);
 internal record BrowserRow(
     string Key, string Kind, string Title, string? Path, string? Status, string? Destination, string? DestinationKey,
     string Category, int Depth, int[] Levels, bool NextSibling, bool HasChildren, bool IsExpanded,
-    bool Separator, bool Active, bool Selected, bool CanReorder);
+    bool Separator, bool Active, bool Selected, bool CanReorder, BrowserActions? Actions);
 internal record BrowserSnapshot(
     bool Demo, bool Loading, string? Error, string? Warning, BrowserRow[] Rows,
-    BrowserCategory[] Categories, BrowserDetails? Details, string? Reveal);
+    BrowserCategory[] Categories, BrowserDetails? Details, string? Reveal, BrowserOperation? Operation);
 
 internal sealed class CoreClient : IDisposable
 {

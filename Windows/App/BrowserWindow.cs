@@ -29,11 +29,16 @@ internal sealed class BrowserWindow : Window
             if (args.DidPositionChange || args.DidPresenterChange) ApplyMinimumSize();
         };
 
-        _view = new BrowserView(demo, AppWindow.ClientSize.Width * 96.0 / Dpi);
+        _view = new BrowserView(demo, AppWindow.ClientSize.Width * 96.0 / Dpi, _handle);
         Content = _view;
         _tray = new StatusTray(this, icon, OpenFromTray, Quit);
         AppWindow.Closing += (_, args) =>
         {
+            if (_view.CompletingOperation || _view.ChoosingDirectory)
+            {
+                args.Cancel = true;
+                return;
+            }
             if (!_closing && _tray.Available)
             {
                 args.Cancel = true;
@@ -87,6 +92,12 @@ internal sealed class BrowserWindow : Window
 
     private void Quit()
     {
+        if (_view.ChoosingDirectory) return;
+        if (_view.CompletingOperation)
+        {
+            OpenFromTray();
+            return;
+        }
         _closing = true;
         Close();
     }

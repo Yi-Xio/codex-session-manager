@@ -9,6 +9,26 @@ struct BrowserCommand: Decodable {
     let after: Bool?
 }
 
+struct BrowserActions: Encodable {
+    var migrationDisabled: String?
+    var deletionDisabled: String?
+}
+
+struct BrowserOperation: Encodable {
+    let token: String
+    let phase: String
+    let title: String
+    var message: String? = nil
+    var path: String? = nil
+    var workspace = false
+    var entries: [Entry] = []
+
+    struct Entry: Encodable {
+        let title: String
+        var subtitle: String? = nil
+    }
+}
+
 struct BrowserRow: Encodable {
     let key: String
     let kind: String
@@ -27,6 +47,7 @@ struct BrowserRow: Encodable {
     let active: Bool
     let selected: Bool
     let canReorder: Bool
+    var actions: BrowserActions? = nil
 }
 
 struct BrowserDetails: Encodable {
@@ -48,6 +69,7 @@ struct BrowserDetails: Encodable {
     let activity: String?
     let active: Bool
     let fields: [Field]
+    var actions: BrowserActions? = nil
 }
 
 struct BrowserSnapshot: Encodable {
@@ -65,6 +87,7 @@ struct BrowserSnapshot: Encodable {
     let categories: [Category]
     let details: BrowserDetails?
     let reveal: String?
+    let operation: BrowserOperation?
 }
 
 actor BrowserHost {
@@ -79,10 +102,18 @@ actor BrowserHost {
     private var overrides: [Session.ID: Session.Activity] = [:]
     private var updatesDuringRefresh: [Session.ID: Session.Activity] = [:]
     private var client: WindowsCodexClient?
+    private var connectionHome: URL?
+    private var forkTask: Task<Void, Never>?
     private var connectionID: UUID?
     private var loading = false
     private var error: String?
     private var notice: String?
+    private var operation: BrowserOperation?
+    private var pendingOperation: PendingOperation?
+
+    private enum PendingOperation {
+        case migration(Session), deletion(Session), workspace(WorkspaceCleanupRequest)
+    }
 
     init(demo: Bool, directory: URL) {
         self.demo = demo
@@ -90,15 +121,60 @@ actor BrowserHost {
         let file = directory.appendingPathComponent(demo ? "demo-layout.json" : "workspace-layout.json")
         layoutFile = file
         layout = (try? JSONDecoder().decode(WorkspaceSidebarLayout.self, from: Data(contentsOf: file))) ?? .init()
+        if !demo { WindowsScratch.recover(in: directory) }
     }
 
     func accept(_ command: BrowserCommand) async {
+        if let operation {
+            guard command.key == operation.token else { return }
+            if command.kind == "dismissOperation", operation.phase != "running" {
+                self.operation = nil
+                pendingOperation = nil
+                send()
+            } else if command.kind == "confirmOperation" {
+                switch pendingOperation {
+                case .migration(let target) where operation.phase == "chooseDirectory":
+                    guard let destination = command.target else { return }
+                    await migrate(target, to: destination, token: operation.token)
+                case .deletion(let target) where operation.phase == "confirm":
+                    await delete(target, token: operation.token)
+                case .workspace(let request) where operation.phase == "confirm":
+                    await cleanup(request, token: operation.token)
+                default:
+                    return
+                }
+            }
+            return
+        }
         if command.kind == "refresh" { refresh(); return }
         guard let catalog else { return }
         let rows = SidebarRows(directories: catalog.directories, layout: layout, collapsedBranches: collapsedBranches).rows
         let row = rows.first { Self.key(for: $0.id) == command.key }
         var reveal: String?
         switch command.kind {
+        case "migrate":
+            guard !loading, let target = session(for: command.key, in: catalog),
+                  actions(for: target, in: catalog).migrationDisabled == nil else { return }
+            selection = .tree(.session(target.id))
+            pendingOperation = .migration(target)
+            operation = BrowserOperation(
+                token: UUID().uuidString, phase: "chooseDirectory", title: "迁移会话", path: target.directory
+            )
+        case "delete":
+            guard !loading, let target = session(for: command.key, in: catalog),
+                  actions(for: target, in: catalog).deletionDisabled == nil else { return }
+            selection = .tree(.session(target.id))
+            pendingOperation = .deletion(target)
+            operation = BrowserOperation(
+                token: UUID().uuidString, phase: "confirm", title: "永久删除会话？",
+                message: "将永久删除该会话及其子代理，此操作无法撤销"
+            )
+        case "cleanupWorkspace":
+            guard !loading, !demo, case .item(.workspace(let path)) = row?.id else { return }
+            selection = .workspace(path)
+            let token = UUID().uuidString
+            operation = BrowserOperation(token: token, phase: "checking", title: "正在核对工作区会话", workspace: true)
+            Task { await self.checkWorkspace(path, token: token) }
         case "toggle":
             switch row?.id {
             case .category(let category): layout.toggleCategory(category); saveLayout()
@@ -151,7 +227,8 @@ actor BrowserHost {
     }
 
     func refresh() {
-        guard !loading else { return }
+        guard !loading, operation == nil else { return }
+        forkTask?.cancel()
         loading = true
         error = nil
         notice = nil
@@ -161,39 +238,55 @@ actor BrowserHost {
     }
 
     func stop() async {
+        forkTask?.cancel()
         connectionID = nil
         await client?.close()
         client = nil
+        connectionHome = nil
     }
 
     private func load() async {
+        var source: (entries: [WindowsCodexClient.IndexEntry], config: WindowsCodexConfiguration, version: String)?
         do {
             let current: SessionCatalog
             if demo {
                 current = try await DemoSessionSource().loadCatalog()
             } else {
                 let live = try await observation()
-                current = try await live.readIndex()
+                let entries = try await live.indexedThreads()
+                let config = try configuration()
+                current = try WindowsCodexClient.catalog(entries, home: config.home)
+                if current.hasIncompleteForkMetadata {
+                    source = (entries, config, await live.version)
+                }
             }
-            catalog = current
-            overrides = updatesDuringRefresh
-            if let selection, current.workspaceID(for: selection) == nil { self.selection = nil }
-            let oldLayout = layout
-            layout.appendNewWorkspaces(current.directories.map(\.id))
-            if layout != oldLayout { saveLayout() }
+            applyCatalog(current)
         } catch {
             if catalog == nil { self.error = error.localizedDescription }
             else { notice = error.localizedDescription }
         }
         loading = false
         send()
+        if let source { refineForks(source.entries, with: source.config, version: source.version) }
+    }
+
+    private func configuration() throws -> WindowsCodexConfiguration {
+        try WindowsCodexConfiguration.discover(scratch: directory.appendingPathComponent("proxy", isDirectory: true))
     }
 
     private func observation() async throws -> WindowsCodexClient {
-        if let client { return client }
-        let config = try WindowsCodexConfiguration.discover(scratch: directory.appendingPathComponent("proxy", isDirectory: true))
+        if let existing = client {
+            if await existing.isConnected { return existing }
+            if let replacement = client, replacement !== existing { return replacement }
+            client = nil
+            connectionHome = nil
+            connectionID = nil
+            overrides.removeAll()
+        }
+        let config = try configuration()
         let (client, events) = try await WindowsCodexClient.open(config)
         self.client = client
+        connectionHome = config.home
         let id = UUID()
         connectionID = id
         Task {
@@ -208,6 +301,7 @@ actor BrowserHost {
                 if connectionID == id {
                     connectionID = nil
                     self.client = nil
+                    connectionHome = nil
                     overrides.removeAll()
                     notice = error.localizedDescription
                     send()
@@ -215,6 +309,228 @@ actor BrowserHost {
             }
         }
         return client
+    }
+
+    private func refineForks(
+        _ entries: [WindowsCodexClient.IndexEntry], with config: WindowsCodexConfiguration, version: String
+    ) {
+        forkTask?.cancel()
+        let connection = connectionID
+        let reader = WindowsForkMetadata(home: WindowsPath.string(config.home), scratch: directory,
+                                        executable: WindowsPath.string(config.executable), version: version)
+        forkTask = Task {
+            guard let origins = try? await reader.resolve(entries), !Task.isCancelled,
+                  connectionID == connection, !loading, operation == nil, let catalog else { return }
+            let unresolved = entries.contains { row in
+                row.summary.forkedFromId == nil && row.summary.source?.isGuardianReview != true && origins[row.summary.id] == nil
+            }
+            let refined = catalog.applyingForkOrigins(origins, isIncomplete: unresolved)
+            self.catalog = refined
+            if let selection, refined.workspaceID(for: selection) == nil { self.selection = nil }
+            send()
+        }
+    }
+
+    private func applyCatalog(_ current: SessionCatalog) {
+        catalog = current
+        overrides = updatesDuringRefresh
+        if let selection, current.workspaceID(for: selection) == nil { self.selection = nil }
+        let oldLayout = layout
+        layout.appendNewWorkspaces(current.directories.map(\.id))
+        if layout != oldLayout { saveLayout() }
+    }
+
+    private func session(for key: String?, in catalog: SessionCatalog) -> Session? {
+        guard let key, key.hasPrefix("session:") else { return nil }
+        return catalog.entry(for: .session(String(key.dropFirst("session:".count))))?.session
+    }
+
+    private func actions(for session: Session, in catalog: SessionCatalog) -> BrowserActions {
+        let reasons = SessionOperationPolicy.restrictions(
+            for: session, in: catalog, canMigrate: !demo, canDelete: !demo, resolvingForks: false, activity: activity
+        )
+        return BrowserActions(
+            migrationDisabled: reasons.migration.map(Self.restrictionMessage),
+            deletionDisabled: reasons.deletion.map(Self.restrictionMessage)
+        )
+    }
+
+    private static func restrictionMessage(_ restriction: SessionOperationPolicy.Restriction) -> String {
+        switch restriction {
+        case .readOnly: "当前会话来源仅供浏览"
+        case .activityUnconfirmed: "会话使用状态待确认"
+        case .inUse: "会话使用中"
+        case .stillLoaded: "Codex 尚未释放会话"
+        case .hasForks: "该会话或其子代理还有分叉会话，无法删除"
+        case .protectedReview: "会话关联 Codex 管理的自动审批记录"
+        case .hasAttachments: "请先处理该会话的附属会话"
+        case .subAgentInUse: "子代理会话使用中"
+        case .subAgentActivityUnconfirmed: "子代理使用状态待确认"
+        case .notInIndex: "会话不在索引中"
+        case .resolvingRelationships: "正在核对会话的分叉关系"
+        case .archived: "请先在 Codex 中恢复归档会话"
+        case .migrating, .deleting, .cleaningWorkspace: "正在处理会话操作"
+        }
+    }
+
+    private func migrate(_ target: Session, to destination: String, token: String) async {
+        pendingOperation = nil
+        guard let catalog, let current = catalog.entry(for: .session(target.id))?.session,
+              current.cleanupIdentity == target.cleanupIdentity,
+              actions(for: current, in: catalog).migrationDisabled == nil else {
+            operation = BrowserOperation(
+                token: token, phase: "result", title: "无法迁移会话", message: WindowsOperationError.changed.errorDescription
+            )
+            send()
+            return
+        }
+        operation = BrowserOperation(token: token, phase: "running", title: "正在迁移会话")
+        send()
+        var result: BrowserOperation
+        do {
+            let workspace = try await sessionOperations().migrate(current, to: destination)
+            result = BrowserOperation(
+                token: token, phase: "result", title: "会话已迁移",
+                message: "实际项目文件需要手动迁移", path: workspace
+            )
+        } catch {
+            result = operationFailure(error, token: token, title: "无法完成会话迁移")
+        }
+        await presentResult(result)
+    }
+
+    private func sessionOperations() throws -> WindowsSessionOperations {
+        guard let client, let connectionHome, !demo else { throw WindowsOperationError.storageUnconfirmed }
+        return WindowsSessionOperations(observer: client, home: connectionHome, data: directory) { [weak self] in
+            guard let self else { throw AppServerError.disconnected }
+            return try await self.observation()
+        }
+    }
+
+    private func delete(_ target: Session, token: String) async {
+        pendingOperation = nil
+        guard let catalog, let current = catalog.entry(for: .session(target.id))?.session,
+              current.cleanupIdentity == target.cleanupIdentity,
+              actions(for: current, in: catalog).deletionDisabled == nil else {
+            operation = operationFailure(WindowsOperationError.changed, token: token, title: "无法删除会话")
+            send()
+            return
+        }
+        operation = BrowserOperation(token: token, phase: "running", title: "正在删除会话")
+        send()
+        let outcome: BrowserOperation
+        do {
+            try await sessionOperations().delete(current)
+            outcome = BrowserOperation(token: token, phase: "result", title: "会话已删除")
+        } catch {
+            outcome = operationFailure(error, token: token, title: "无法完成会话删除")
+        }
+        await presentResult(outcome)
+    }
+
+    private func checkWorkspace(_ path: String, token: String) async {
+        let result: BrowserOperation
+        do {
+            let preview = try await sessionOperations().previewWorkspace(at: path)
+            guard operation?.token == token else { return }
+            if preview.removalOrder == nil {
+                let issues = preview.issues.filter { $0 != .projectsUnconfirmed }.map { issue in
+                    BrowserOperation.Entry(
+                        title: issue.message,
+                        subtitle: preview.relatedSessionsByIssue[issue]?.map {
+                            $0.directory == path ? $0.displayTitle : "\($0.displayTitle)  ·  \($0.directory)"
+                        }.joined(separator: "\n")
+                    )
+                }
+                result = BrowserOperation(
+                    token: token, phase: "blocked", title: "无法删除工作区会话", path: path, workspace: true, entries: issues
+                )
+            } else {
+                pendingOperation = .workspace(WorkspaceCleanupRequest(path: path, preview: preview))
+                let entries = preview.sessions.map { session in
+                    let count = preview.descendants[session.id, default: []].count
+                    return BrowserOperation.Entry(
+                        title: session.displayTitle, subtitle: count == 0 ? nil : "关联子代理 \(count) 个"
+                    )
+                }
+                let count = preview.subAgentCount > 0 ? "，另有子代理 \(preview.subAgentCount) 个" : ""
+                result = BrowserOperation(
+                    token: token, phase: "confirm", title: "永久删除工作区会话？",
+                    message: "将删除 \(preview.sessions.count) 条会话\(count)\n删除后无法撤销\nCodex 项目记录、工作区目录和文件会保留",
+                    path: path, workspace: true, entries: entries
+                )
+            }
+        } catch {
+            result = BrowserOperation(
+                token: token, phase: "blocked", title: "无法删除工作区会话",
+                message: (error as? LocalizedError)?.errorDescription ?? "无法核对待删除的会话，请刷新后重试",
+                path: path, workspace: true
+            )
+        }
+        guard operation?.token == token else { return }
+        operation = result
+        send()
+    }
+
+    private func cleanup(_ request: WorkspaceCleanupRequest, token: String) async {
+        pendingOperation = nil
+        operation = BrowserOperation(token: token, phase: "running", title: "正在清理工作区会话", workspace: true)
+        send()
+        let outcome: BrowserOperation
+        do {
+            let result = try await sessionOperations().cleanupWorkspace(request)
+            let removed = result.items.filter { $0.status == .removed }.count
+            let remaining = result.items.filter { $0.status == .remaining }.count
+            let unconfirmed = result.items.count - removed - remaining
+            let summary = "已删除 \(removed) 条 · 仍保留 \(remaining) 条 · 待确认 \(unconfirmed) 条"
+            let labels = result.disambiguatingIDs
+            let entries: [BrowserOperation.Entry] = result.stopReason == nil ? [] : result.items.filter { !$0.session.isSubAgentSession }.map { item in
+                let status = switch item.status {
+                case .removed: "已删除"
+                case .remaining: "仍保留"
+                case .unconfirmed: "待确认"
+                }
+                let name = item.session.displayTitle + (labels[item.session.id].map { "  \($0)" } ?? "")
+                return BrowserOperation.Entry(title: name, subtitle: status)
+            }
+            outcome = BrowserOperation(
+                token: token, phase: "result", title: result.stopReason == nil ? "工作区会话已清理" : "工作区清理已停止",
+                message: [summary, result.stopReason].compactMap { $0 }.joined(separator: "\n\n"),
+                path: request.path, workspace: true, entries: entries
+            )
+        } catch {
+            outcome = BrowserOperation(
+                token: token, phase: "result", title: "无法完成工作区清理",
+                message: (error as? LocalizedError)?.errorDescription ?? "请刷新后重新确认",
+                path: request.path, workspace: true
+            )
+        }
+        await presentResult(outcome)
+    }
+
+    private func operationFailure(_ error: any Error, token: String, title: String) -> BrowserOperation {
+        let outcome = (error as? WindowsOperationError) == .resultUnconfirmed ? "结果待确认" : title
+        let message = (error as? LocalizedError)?.errorDescription ?? "请刷新列表并核对会话状态"
+        return BrowserOperation(token: token, phase: "result", title: outcome, message: message)
+    }
+
+    private func presentResult(_ result: BrowserOperation) async {
+        forkTask?.cancel()
+        var result = result
+        loading = true
+        updatesDuringRefresh.removeAll()
+        do {
+            let connected = try await observation()
+            let updated = try await connected.readIndex()
+            guard client === connected else { throw AppServerError.disconnected }
+            applyCatalog(updated)
+        } catch {
+            let refreshIssue = "列表刷新失败，请稍后重试"
+            result.message = [result.message, refreshIssue].compactMap { $0 }.joined(separator: "\n\n")
+        }
+        loading = false
+        operation = result
+        send()
     }
 
     private func saveLayout() {
@@ -251,7 +567,7 @@ actor BrowserHost {
         }
         let snapshot = BrowserSnapshot(
             demo: demo, loading: loading, error: error, warning: warning, rows: rows, categories: categories,
-            details: catalog.flatMap(makeDetails), reveal: reveal
+            details: catalog.flatMap(makeDetails), reveal: reveal, operation: operation
         )
         if var bytes = try? JSONEncoder().encode(snapshot) {
             bytes.append(0x0A)
@@ -296,7 +612,10 @@ actor BrowserHost {
             destination: fields.destination, destinationKey: destinationKey, category: category, depth: fields.depth, levels: fields.levels,
             nextSibling: fields.next, hasChildren: fields.children, isExpanded: fields.expanded,
             separator: fields.separator, active: fields.active,
-            selected: selection.map { row.id == .item($0) } ?? false, canReorder: Self.dragItem(for: row.id) != nil
+            selected: selection.map { row.id == .item($0) } ?? false, canReorder: Self.dragItem(for: row.id) != nil,
+            actions: fields.kind == "workspace" ? workspaceActions : catalog.flatMap {
+                catalog in session(for: key, in: catalog).map { actions(for: $0, in: catalog) }
+            }
         )
     }
 
@@ -312,12 +631,16 @@ actor BrowserHost {
                     .init(title: "分类", values: [.init(title: layout.categoryName(for: path))]),
                     .init(title: "工作区", values: [.init(title: directory.path)]),
                     .init(title: "会话数", values: [.init(title: String(directory.sessions.count))])
-                ]
+                ], actions: workspaceActions
             )
         case .tree(let id):
             guard let entry = catalog.entry(for: id) else { return nil }
             return makeSessionDetails(entry: entry, catalog: catalog)
         }
+    }
+
+    private var workspaceActions: BrowserActions {
+        BrowserActions(migrationDisabled: "工作区只支持清理会话", deletionDisabled: demo ? "当前会话来源仅供浏览" : nil)
     }
 
     private func makeSessionDetails(entry: SessionCatalog.Directory.TreeRow.Entry, catalog: SessionCatalog) -> BrowserDetails {
@@ -372,7 +695,8 @@ actor BrowserHost {
             key: Self.key(for: .item(.tree(entry.id))),
             title: session?.displayTitle ?? entry.id.sessionID,
             status: session == nil ? "不在索引中" : (session?.isArchived == true ? "已归档" : nil),
-            activity: availability, active: state?.isInUse == true, fields: fields
+            activity: availability, active: state?.isInUse == true, fields: fields,
+            actions: session.map { actions(for: $0, in: catalog) }
         )
     }
 

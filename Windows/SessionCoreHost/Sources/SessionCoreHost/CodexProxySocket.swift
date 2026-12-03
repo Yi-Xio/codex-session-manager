@@ -2,7 +2,7 @@ import Foundation
 import SessionCore
 import WinSDK
 
-final class CodexProxySocket: @unchecked Sendable {
+final class CodexProxySocket: WindowsCodexTransport, @unchecked Sendable {
     private let process: Process
     private let writer: FileHandle
     private let reader: FileHandle

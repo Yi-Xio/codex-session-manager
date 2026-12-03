@@ -1,0 +1,4 @@
+module WindowsProcessSupport [system] {
+    header "WindowsProcessSupport.h"
+    export *
+}

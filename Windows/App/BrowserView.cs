@@ -18,11 +18,12 @@ using Windows.UI;
 
 namespace CodexSessionManager.Windows;
 
-internal sealed class BrowserView : Grid, IDisposable
+internal sealed partial class BrowserView : Grid, IDisposable
 {
     private const string SidebarReorderFormat = "CodexSessionManager.SidebarReorder";
     private readonly CoreClient _core;
     private readonly bool _demo;
+    private readonly nint _windowHandle;
     private readonly Grid _sidebarSurface = new();
     private readonly Grid _detailSurface = new();
     private readonly ColumnDefinition _sidebarWidth = new();
@@ -54,18 +55,20 @@ internal sealed class BrowserView : Grid, IDisposable
     private BrowserSnapshot? _snapshot;
     private BrowserDetails? _shownDetails;
     private ScrollViewer? _detailScroll;
+    private Storyboard? _detailFade;
     private SidebarTile? _dragSource;
     private (SidebarTile Tile, BrowserCommand Move)? _dropTarget;
     private bool _dark;
     private double _preferredSidebarWidth = BrowserWindowLayout.DefaultSidebarWidth;
 
-    public BrowserView(bool demo, double clientWidth)
+    public BrowserView(bool demo, double clientWidth, nint windowHandle)
     {
         _demo = demo;
+        _windowHandle = windowHandle;
         _divider = new SidebarDivider(this);
         _core = new CoreClient(DispatcherQueue);
         _core.Snapshot += Update;
-        _core.Failed += ShowFailure;
+        _core.Failed += ConnectionFailed;
         ConfigureLayout();
         ApplySidebarWidth(clientWidth);
         ActualThemeChanged += (_, _) => ApplyTheme();
@@ -175,14 +178,19 @@ internal sealed class BrowserView : Grid, IDisposable
 
     private void Update(BrowserSnapshot snapshot)
     {
+        var completed = _shownOperation?.Phase == "running" && snapshot.Operation?.Phase == "result";
         _snapshot = snapshot;
         _warning.Text = snapshot.Warning ?? string.Empty;
-        _refresh.IsEnabled = !snapshot.Loading;
+        _refresh.IsEnabled = !snapshot.Loading && snapshot.Operation is null;
+        PresentOperation(snapshot.Operation);
+        if (completed)
+        {
+            var remaining = snapshot.Rows.Select(row => row.Key).ToHashSet(StringComparer.Ordinal);
+            for (var index = _rows.Count - 1; index >= 0; index--)
+                if (!remaining.Contains(_rows[index].Row.Key)) _rows.RemoveAt(index);
+        }
         UpdateRows(snapshot);
-        UpdateDetails(snapshot.Details);
-        _detailPrompt.Visibility = snapshot.Details is null
-            && snapshot.Rows.Any(row => row.Kind == "workspace" || row is { Kind: "category", HasChildren: true })
-            ? Visibility.Visible : Visibility.Collapsed;
+        UpdateOperationDetails(snapshot, completed);
         if (snapshot.Rows.Length > 0)
         {
             _emptySidebar.Children.Clear();
@@ -191,6 +199,44 @@ internal sealed class BrowserView : Grid, IDisposable
         else if (snapshot.Error is { } error) ShowFailure(error);
         else if (snapshot.Loading) ShowLoading();
         else ShowEmpty("没有可显示的会话");
+    }
+
+    private void UpdateOperationDetails(BrowserSnapshot snapshot, bool completed)
+    {
+        if (_detailFade is not null)
+        {
+            if (snapshot.Details is null) return;
+            _detailFade.Stop();
+            _detailFade = null;
+        }
+        if (completed && snapshot.Details is null && _shownDetails is not null
+            && new global::Windows.UI.ViewManagement.UISettings().AnimationsEnabled)
+        {
+            var fade = new Storyboard();
+            var opacity = new DoubleAnimation { From = 1, To = 0, Duration = TimeSpan.FromMilliseconds(160) };
+            Storyboard.SetTarget(opacity, _details);
+            Storyboard.SetTargetProperty(opacity, "Opacity");
+            fade.Children.Add(opacity);
+            fade.Completed += (_, _) =>
+            {
+                if (_detailFade != fade) return;
+                _detailFade = null;
+                fade.Stop();
+                ApplyOperationDetails(_snapshot ?? snapshot);
+            };
+            _detailFade = fade;
+            fade.Begin();
+            return;
+        }
+        ApplyOperationDetails(snapshot);
+    }
+
+    private void ApplyOperationDetails(BrowserSnapshot snapshot)
+    {
+        UpdateDetails(snapshot.Details);
+        _detailPrompt.Visibility = snapshot.Details is null
+            && snapshot.Rows.Any(row => row.Kind == "workspace" || row is { Kind: "category", HasChildren: true })
+            ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void UpdateRows(BrowserSnapshot snapshot)
@@ -344,12 +390,12 @@ internal sealed class BrowserView : Grid, IDisposable
         _detailScroll = scroll;
         if (offset > 0) scroll.Loaded += (_, _) => scroll.ChangeView(null, offset, null, true);
         pane.Children.Add(scroll);
-        if (details.Activity is { } activity)
+        if (details.Activity is not null || details.Actions is not null)
         {
             var footer = new Border
             {
                 BorderBrush = Divider, BorderThickness = new Thickness(0, 1, 0, 0), Padding = new Thickness(20, 12, 20, 12),
-                Child = SecondaryText(activity, 12)
+                Child = OperationFooter(details)
             };
             Grid.SetRow(footer, 1);
             pane.Children.Add(footer);
@@ -412,7 +458,14 @@ internal sealed class BrowserView : Grid, IDisposable
                 create.Click += async (_, _) => await EditCategory(row, null);
                 move.Items.Add(create);
                 menu.Items.Add(move);
+                AppendOperationMenu(menu, row);
             };
+            return menu;
+        }
+        if (row.Kind == "session" && row.Actions is not null)
+        {
+            var menu = new MenuFlyout();
+            AppendOperationMenu(menu, row);
             return menu;
         }
         if (row.Kind != "category" || row.Key == "category:standard") return null;
@@ -431,7 +484,7 @@ internal sealed class BrowserView : Grid, IDisposable
         var content = new StackPanel { Spacing = 5 };
         content.Children.Add(input);
         content.Children.Add(validation);
-        var dialog = new ContentDialog
+        var dialog = new CompactContentDialog
         {
             XamlRoot = XamlRoot,
             Title = original is null ? "新建分类" : "重命名分类",

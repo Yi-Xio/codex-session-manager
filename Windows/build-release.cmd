@@ -10,15 +10,16 @@ set "CSM_TOOLS=%~f1"
 set "CSM_DOTNET=%~f2"
 set "CSM_WORK=%~f3"
 set "CSM_OUTPUT=%~f4"
-set "CSM_SWIFT=%CSM_TOOLS%\swift"
+set "CSM_SWIFT=%CSM_TOOLS%\Swift"
 set "CSM_SWIFT_BIN=%CSM_SWIFT%\Toolchains\6.2.3+Asserts\usr\bin"
 set "CSM_SWIFT_SDK=%CSM_SWIFT%\Platforms\6.2.3\Windows.platform\Developer\SDKs\Windows.sdk"
 set "CSM_SWIFT_RESOURCES=%CSM_SWIFT_SDK%\usr\lib\swift"
 set "CSM_SWIFT_LIB=%CSM_SWIFT_RESOURCES%\windows\x86_64"
-set "CSM_VC=%CSM_TOOLS%\vc"
-set "CSM_KERNEL_HEADERS=%CSM_TOOLS%\windows-sdk-common\c\Include\10.0.26100.0"
-set "CSM_KERNEL_LIB=%CSM_TOOLS%\microsoft.windows.sdk.cpp.x64.10.0.26100.9457\c"
-set "CSM_SDK_BIN=%CSM_TOOLS%\windows-sdk-common\c\bin\10.0.26100.0\x64"
+set "CSM_VC=%CSM_TOOLS%\MSVC"
+set "CSM_WINDOWS_SDK=%CSM_TOOLS%\WindowsSDK"
+set "CSM_KERNEL_HEADERS=%CSM_WINDOWS_SDK%\Common\c\Include\10.0.26100.0"
+set "CSM_KERNEL_LIB=%CSM_WINDOWS_SDK%\x64\c"
+set "CSM_SDK_BIN=%CSM_WINDOWS_SDK%\Common\c\bin\10.0.26100.0\x64"
 set "CSM_PUBLISH=%CSM_WORK%\publish-%RANDOM%-%RANDOM%"
 set "CSM_OBJECTS=%CSM_WORK%\objects"
 set "CSM_CACHE=%CSM_WORK%\clang-cache"
@@ -53,6 +54,12 @@ set "MSBUILDDISABLENODERESUSE=1"
 set "NUGET_PACKAGES=%CSM_WORK%\packages"
 set "NUGET_HTTP_CACHE_PATH=%CSM_WORK%\nuget-http"
 set "NUGET_PLUGINS_CACHE_PATH=%CSM_WORK%\nuget-plugins"
+set "CSM_NUGET_SOURCE=https://api.nuget.org/v3/index.json"
+set "CSM_NUGET_FALLBACK="
+if exist "%CSM_TOOLS%\NuGetPackages\." (
+    set "CSM_NUGET_SOURCE=%CSM_TOOLS%\NuGetPackages"
+    set "CSM_NUGET_FALLBACK=%CSM_TOOLS%\NuGetPackages"
+)
 
 set "CSM_CORE_INPUTS="
 set "CSM_HOST_INPUTS="
@@ -64,14 +71,14 @@ set "CSM_INCLUDES=-Xcc -isystem -Xcc "%CSM_VC%\include" -Xcc -isystem -Xcc "%CSM
 pushd "%CSM_WORK%" || exit /b 1
 "%CSM_SWIFT_BIN%\swift-frontend.exe" %CSM_FLAGS% %CSM_INCLUDES% -static -module-name SessionCore -emit-module -emit-module-path "%CSM_OBJECTS%\SessionCore.swiftmodule" %CSM_CORE_INPUTS% || goto failed
 "%CSM_SWIFT_BIN%\swift-frontend.exe" %CSM_FLAGS% %CSM_INCLUDES% -static -module-name SessionCore -emit-object -O -o "%CSM_OBJECTS%\SessionCore.obj" %CSM_CORE_INPUTS% || goto failed
-"%CSM_SWIFT_BIN%\swift-frontend.exe" %CSM_FLAGS% %CSM_INCLUDES% -module-name SessionCoreHost -I "%CSM_OBJECTS%" -emit-object -O -o "%CSM_OBJECTS%\SessionCoreHost.obj" %CSM_HOST_INPUTS% || goto failed
-"%CSM_SWIFT_BIN%\lld-link.exe" /nologo /subsystem:console /out:"%CSM_PUBLISH%\SessionCoreHost.exe" /defaultlib:msvcrt /defaultlib:oldnames /defaultlib:bcrypt ^
+"%CSM_SWIFT_BIN%\swift-frontend.exe" %CSM_FLAGS% %CSM_INCLUDES% -module-name SessionCoreHost -I "%CSM_OBJECTS%" -I "%CSM_PROJECT%\Windows\SessionCoreHost\Sources\WindowsProcessSupport" -emit-object -O -o "%CSM_OBJECTS%\SessionCoreHost.obj" %CSM_HOST_INPUTS% || goto failed
+"%CSM_SWIFT_BIN%\lld-link.exe" /nologo /subsystem:console /out:"%CSM_PUBLISH%\SessionCoreHost.exe" /defaultlib:msvcrt /defaultlib:oldnames /defaultlib:bcrypt /defaultlib:advapi32 ^
     /libpath:"%CSM_SWIFT_LIB%" /libpath:"%CSM_VC%\lib\x64" /libpath:"%CSM_KERNEL_LIB%\ucrt\x64" /libpath:"%CSM_KERNEL_LIB%\um\x64" ^
     "%CSM_OBJECTS%\SessionCore.obj" "%CSM_OBJECTS%\SessionCoreHost.obj" "%CSM_SWIFT_LIB%\swiftrt.obj" || goto failed
 "%CSM_SDK_BIN%\mt.exe" -nologo -manifest "%CSM_PROJECT%\Windows\App\app.manifest" -outputresource:"%CSM_PUBLISH%\SessionCoreHost.exe;#1" || goto failed
 xcopy "%CSM_SWIFT%\Runtime\*.dll" "%CSM_PUBLISH%\" /Y /I /Q || goto failed
 
-"%CSM_DOTNET%\dotnet.exe" restore "%CSM_APP%" --source https://api.nuget.org/v3/index.json -p:NuGetAudit=false -p:Platform=x64 -p:BaseIntermediateOutputPath="%CSM_WORK%\app-obj/" || goto failed
+"%CSM_DOTNET%\dotnet.exe" restore "%CSM_APP%" --source "%CSM_NUGET_SOURCE%" "-p:RestoreFallbackFolders=%CSM_NUGET_FALLBACK%" -p:NuGetAudit=false -p:Platform=x64 -p:BaseIntermediateOutputPath="%CSM_WORK%\app-obj/" || goto failed
 "%CSM_DOTNET%\dotnet.exe" publish "%CSM_APP%" --no-restore -c Release -r win-x64 -o "%CSM_PUBLISH%" -p:Platform=x64 -p:UseSharedCompilation=false -p:BaseIntermediateOutputPath="%CSM_WORK%\app-obj/" || goto failed
 for %%D in ("%CSM_OUTPUT%") do if not exist "%%~dpD" mkdir "%%~dpD" || goto failed
 call :publish || goto failed

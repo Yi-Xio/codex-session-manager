@@ -5,6 +5,10 @@ let package = Package(
     name: "SessionCoreHost",
     dependencies: [.package(path: "../../Core")],
     targets: [
-        .executableTarget(name: "SessionCoreHost", dependencies: [.product(name: "SessionCore", package: "core")])
+        .systemLibrary(name: "WindowsProcessSupport"),
+        .executableTarget(
+            name: "SessionCoreHost",
+            dependencies: [.product(name: "SessionCore", package: "core"), "WindowsProcessSupport"]
+        )
     ]
 )
