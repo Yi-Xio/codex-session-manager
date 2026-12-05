@@ -40,6 +40,9 @@ final class SessionApplicationDelegate: NSObject, NSApplicationDelegate {
             // The user may have closed the window while Launch Services was activating the app.
             if !registration.isStowed, windows.contains(where: { $0 === registration }) {
                 show(registration, refresh: false)
+            } else {
+                // A delayed reopen can restore the regular activation policy of the stowed app.
+                stowApplicationIfNeeded()
             }
             return false
         }
@@ -51,6 +54,10 @@ final class SessionApplicationDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         revealCompletingOperation() ? .terminateCancel : .terminateNow
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        stowApplicationIfNeeded()
     }
 
     func register(_ window: SessionWindowRegistration.WindowView) {
@@ -79,7 +86,21 @@ final class SessionApplicationDelegate: NSObject, NSApplicationDelegate {
 
         registration.isStowed = true
         window.orderOut(nil)
+        stowApplicationIfNeeded()
         return false
+    }
+
+    private func stowApplicationIfNeeded() {
+        // Wait for an in-flight Launch Services reopen before changing the Dock policy it can restore.
+        guard pendingActivation == nil, NSApp.activationPolicy() == .regular, statusItem?.isVisible == true,
+              !windows.isEmpty, windows.allSatisfy(\.isStowed) else { return }
+
+        // Let AppKit relinquish the foreground before removing the app from the Dock.
+        if NSApp.isActive {
+            NSApp.hide(nil)
+        } else {
+            NSApp.setActivationPolicy(.accessory)
+        }
     }
 
     @objc private func statusButtonPressed(_ button: NSStatusBarButton) {
@@ -95,12 +116,7 @@ final class SessionApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openFromStatusBar() {
-        guard let registration = windows.last, let window = registration.window else { return }
-        if registration.isStowed, !window.isOnActiveSpace,
-           !window.collectionBehavior.contains(.canJoinAllSpaces) {
-            // Keep the stowed window eligible to move through asynchronous app activation.
-            window.collectionBehavior.insert(.moveToActiveSpace)
-        }
+        guard let registration = windows.last, registration.window != nil else { return }
         show(registration, refresh: true)
 
         if let pendingActivation {
@@ -122,6 +138,7 @@ final class SessionApplicationDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor [weak self] in
                 guard self?.pendingActivation?.id == requestID else { return }
                 self?.pendingActivation = nil
+                self?.stowApplicationIfNeeded()
             }
         }
     }
@@ -145,6 +162,13 @@ final class SessionApplicationDelegate: NSObject, NSApplicationDelegate {
 
     private func show(_ registration: SessionWindowRegistration.WindowView, refresh: Bool) {
         guard let window = registration.window else { return }
+        if registration.isStowed, !window.isOnActiveSpace,
+           !window.collectionBehavior.contains(.canJoinAllSpaces) {
+            // Keep the stowed window eligible to move through asynchronous app activation.
+            window.collectionBehavior.insert(.moveToActiveSpace)
+        }
+        registration.isStowed = false
+        if NSApp.activationPolicy() == .accessory { NSApp.setActivationPolicy(.regular) }
         if NSApp.isHidden { NSApp.unhide(nil) }
         if window.isMiniaturized { window.deminiaturize(nil) }
 
@@ -156,7 +180,6 @@ final class SessionApplicationDelegate: NSObject, NSApplicationDelegate {
             window.makeKeyAndOrderFront(nil)
         }
         NSApp.activate()
-        registration.isStowed = false
         if refresh, modal == nil {
             registration.model.refreshForOpening()
         }
